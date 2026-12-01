@@ -97,7 +97,7 @@ void runBenchmark(const std::string& inputDirectory) {
             "no .tensor inputs found; run tools/prepare_images.py first");
     }
 
-    InferenceScheduler scheduler("/data/local/tmp/mobilenetv2.tflite");
+    InferenceScheduler scheduler("/data/local/tmp/mobilenetv2.mnn");
     const std::string reportPath =
         "/data/local/tmp/thermal_benchmark_results.csv";
     std::ofstream report(reportPath, std::ios::trunc);
@@ -115,7 +115,7 @@ void runBenchmark(const std::string& inputDirectory) {
         std::cout << "[Benchmark] Starting " << passName << " on "
                   << (expectedBackend == ExecutionBackend::CPU_FALLBACK
                           ? "CPU"
-                          : "TensorFlow Lite GPU delegate")
+                          : "MNN OpenCL primary backend")
                   << ".\n";
         for (const auto& tensorFile : tensorFiles) {
             const auto input = loadTensor(tensorFile);
@@ -145,14 +145,13 @@ void runBenchmark(const std::string& inputDirectory) {
 
     };
 
-    runPass("GPU delegate pass", ExecutionBackend::GPU_DELEGATE);
+    runPass("OpenCL GPU pass", ExecutionBackend::OPENCL_GPU);
     scheduler.switchBackend(ExecutionBackend::CPU_FALLBACK);
     runPass("CPU fallback pass", ExecutionBackend::CPU_FALLBACK);
-    scheduler.switchBackend(ExecutionBackend::GPU_DELEGATE);
-    runPass("GPU delegate recovery pass", ExecutionBackend::GPU_DELEGATE);
-    std::cout << "[Benchmark] GPU delegate -> CPU -> GPU delegate switching "
-                 "verified. Delegate attachment does not prove that every "
-                 "model operation ran on the GPU.\n";
+    scheduler.switchBackend(ExecutionBackend::OPENCL_GPU);
+    runPass("OpenCL GPU recovery pass", ExecutionBackend::OPENCL_GPU);
+    std::cout << "[Benchmark] OpenCL -> CPU -> OpenCL primary-backend "
+                 "switching verified.\n";
     std::cout << "[Benchmark] Predictions: " << reportPath << "\n";
 }
 }
@@ -186,7 +185,7 @@ int main(int argc, char** argv) {
                 "prepare and push them with tools/prepare_images.py");
         }
         ThermalMonitor monitor(ThermalConfig::THERMAL_ZONE_PATH);
-        InferenceScheduler scheduler("/data/local/tmp/mobilenetv2.tflite");
+        InferenceScheduler scheduler("/data/local/tmp/mobilenetv2.mnn");
         std::vector<Prediction> latestPredictions(tensorFiles.size());
         size_t nextTensor = 0;
         const std::string reportPath =
@@ -214,7 +213,7 @@ int main(int argc, char** argv) {
             } else if (currentTemp <
                        (ThermalConfig::TEMP_WARNING_THRESHOLD_C -
                         ThermalConfig::HYSTERESIS_RECOVERY_DELTA_C)) {
-                scheduler.switchBackend(ExecutionBackend::GPU_DELEGATE);
+                scheduler.switchBackend(ExecutionBackend::OPENCL_GPU);
             }
 
             const auto& tensorFile = tensorFiles[nextTensor];
@@ -230,7 +229,7 @@ int main(int argc, char** argv) {
             const std::string backend =
                 scheduler.currentBackend() == ExecutionBackend::CPU_FALLBACK
                     ? "CPU"
-                    : "GPU delegate";
+                    : "MNN OpenCL primary";
             latestPredictions[nextTensor] = {
                 tensorFile.filename().string(), classIndex, *best, durationMs,
                 backend};

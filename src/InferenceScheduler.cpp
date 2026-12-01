@@ -1,8 +1,5 @@
 #include "InferenceScheduler.hpp"
 
-#include <tensorflow/lite/delegates/gpu/delegate.h>
-#include <tensorflow/lite/kernels/register.h>
-
 #include <algorithm>
 #include <chrono>
 #include <iostream>
@@ -10,133 +7,135 @@
 
 namespace {
 constexpr size_t kInputSize = 3 * 224 * 224;
+
+bool isFloat32(const MNN::Tensor* tensor) {
+    const halide_type_t type = tensor->getType();
+    return type.code == halide_type_float && type.bits == 32;
+}
 }
 
 InferenceScheduler::InferenceScheduler(const std::string& modelPath)
-    : model_(tflite::FlatBufferModel::BuildFromFile(modelPath.c_str())) {
-    if (!model_) {
-        throw std::runtime_error("could not load TensorFlow Lite model: " +
-                                 modelPath);
+    : interpreter_(MNN::Interpreter::createFromFile(modelPath.c_str())) {
+    if (!interpreter_) {
+        throw std::runtime_error("could not load MNN model: " + modelPath);
     }
-    if (!initializeSession(ExecutionBackend::GPU_DELEGATE)) {
-        throw std::runtime_error(
-            "TensorFlow Lite GPU delegate could not initialize; refusing to "
-            "start on CPU");
+    try {
+        if (initializeSession(ExecutionBackend::OPENCL_GPU)) {
+            return;
+        }
+    } catch (...) {
+        MNN::Interpreter::destroy(interpreter_);
+        interpreter_ = nullptr;
+        throw;
     }
+    MNN::Interpreter::destroy(interpreter_);
+    interpreter_ = nullptr;
+    throw std::runtime_error(
+        "MNN OpenCL GPU session could not be created; refusing to start "
+        "on CPU");
 }
 
 InferenceScheduler::~InferenceScheduler() {
-    interpreter_.reset();
-    if (gpuDelegate_) {
-        TfLiteGpuDelegateV2Delete(gpuDelegate_);
+    if (interpreter_) {
+        if (session_) {
+            interpreter_->releaseSession(session_);
+        }
+        MNN::Interpreter::destroy(interpreter_);
     }
 }
 
 bool InferenceScheduler::initializeSession(ExecutionBackend backend) {
-    tflite::ops::builtin::BuiltinOpResolver resolver;
-    std::unique_ptr<tflite::Interpreter> nextInterpreter;
-    const TfLiteStatus buildStatus =
-        tflite::InterpreterBuilder(*model_, resolver)(&nextInterpreter);
-    if (buildStatus != kTfLiteOk || !nextInterpreter) {
-        throw std::runtime_error("could not create TensorFlow Lite interpreter");
+    MNN::ScheduleConfig config;
+    config.type = backend == ExecutionBackend::OPENCL_GPU
+                      ? MNN_FORWARD_OPENCL
+                      : MNN_FORWARD_CPU;
+    config.backupType = backend == ExecutionBackend::OPENCL_GPU
+                            ? MNN_FORWARD_OPENCL
+                            : MNN_FORWARD_CPU;
+    config.numThread = backend == ExecutionBackend::CPU_FALLBACK ? 4 : 1;
+
+    MNN::Session* nextSession = interpreter_->createSession(config);
+    if (!nextSession) {
+        std::cerr << "[Scheduler Warning] MNN could not create the "
+                  << (backend == ExecutionBackend::OPENCL_GPU ? "OpenCL GPU"
+                                                              : "CPU")
+                  << " session.\n";
+        return false;
     }
-    if (nextInterpreter->inputs().empty() ||
-        nextInterpreter->outputs().empty()) {
+
+    int activeBackend = -1;
+    if (!interpreter_->getSessionInfo(nextSession, MNN::Interpreter::BACKENDS,
+                                      &activeBackend) ||
+        activeBackend != config.type) {
+        interpreter_->releaseSession(nextSession);
+        std::cerr << "[Scheduler Warning] MNN did not select the requested "
+                  << (backend == ExecutionBackend::OPENCL_GPU ? "OpenCL"
+                                                              : "CPU")
+                  << " primary backend.\n";
+        return false;
+    }
+
+    MNN::Tensor* inputTensor = interpreter_->getSessionInput(nextSession, nullptr);
+    MNN::Tensor* outputTensor =
+        interpreter_->getSessionOutput(nextSession, nullptr);
+    if (!inputTensor || !outputTensor || !isFloat32(inputTensor) ||
+        !isFloat32(outputTensor) || inputTensor->dimensions() != 4) {
+        interpreter_->releaseSession(nextSession);
         throw std::runtime_error(
-            "model must have at least one input and one output");
-    }
-    nextInterpreter->SetNumThreads(backend == ExecutionBackend::CPU_FALLBACK
-                                       ? 4
-                                       : 2);
-
-    TfLiteDelegate* nextGpuDelegate = nullptr;
-    if (backend == ExecutionBackend::GPU_DELEGATE) {
-        nextGpuDelegate =
-            TfLiteGpuDelegateV2Create(nullptr);
-        if (!nextGpuDelegate) {
-            std::cerr << "[Scheduler Warning] TensorFlow Lite GPU delegate "
-                         "is unavailable.\n";
-            return false;
-        }
-        if (nextInterpreter->ModifyGraphWithDelegate(nextGpuDelegate) !=
-            kTfLiteOk) {
-            nextInterpreter.reset();
-            TfLiteGpuDelegateV2Delete(nextGpuDelegate);
-            throw std::runtime_error(
-                "GPU delegate rejected the TensorFlow Lite model");
-        }
+            "MNN model must have float32 input and output and a supported "
+            "four-dimensional input");
     }
 
-    if (nextInterpreter->AllocateTensors() != kTfLiteOk) {
-        nextInterpreter.reset();
-        if (nextGpuDelegate) {
-            TfLiteGpuDelegateV2Delete(nextGpuDelegate);
-        }
-        throw std::runtime_error("could not allocate TensorFlow Lite tensors");
-    }
-
-    const TfLiteTensor* inputTensor = nextInterpreter->input_tensor(0);
-    if (!inputTensor || !inputTensor->dims || inputTensor->dims->size != 4 ||
-        inputTensor->type != kTfLiteFloat32) {
-        nextInterpreter.reset();
-        if (nextGpuDelegate) {
-            TfLiteGpuDelegateV2Delete(nextGpuDelegate);
-        }
-        throw std::runtime_error(
-            "model input must be a four-dimensional float32 tensor");
-    }
-
-    const int* dims = inputTensor->dims->data;
-    const bool isNhwc = dims[0] == 1 && dims[1] == 224 &&
+    const std::vector<int> dims = inputTensor->shape();
+    const bool isNhwc = dims.size() == 4 && dims[0] == 1 && dims[1] == 224 &&
                         dims[2] == 224 && dims[3] == 3;
-    const bool isNchw = dims[0] == 1 && dims[1] == 3 &&
+    const bool isNchw = dims.size() == 4 && dims[0] == 1 && dims[1] == 3 &&
                         dims[2] == 224 && dims[3] == 224;
     if (!isNhwc && !isNchw) {
-        nextInterpreter.reset();
-        if (nextGpuDelegate) {
-            TfLiteGpuDelegateV2Delete(nextGpuDelegate);
-        }
+        interpreter_->releaseSession(nextSession);
         throw std::runtime_error(
-            "model input shape must be [1,224,224,3] or [1,3,224,224]");
+            "MNN model input shape must be [1,224,224,3] or [1,3,224,224]");
     }
 
-    interpreter_.reset();
-    if (gpuDelegate_) {
-        TfLiteGpuDelegateV2Delete(gpuDelegate_);
+    if (session_) {
+        interpreter_->releaseSession(session_);
     }
-    interpreter_ = std::move(nextInterpreter);
-    gpuDelegate_ = nextGpuDelegate;
+    session_ = nextSession;
     inputIsNhwc_ = isNhwc;
     currentBackend_ = backend;
 
-    if (backend == ExecutionBackend::GPU_DELEGATE) {
-        std::cout << "[Scheduler] TensorFlow Lite GPU delegate attached. "
-                     "Unsupported model operators may still execute on CPU; "
-                     "check Android logs for delegate warnings.\n";
-    }
+    std::cout << "[Scheduler] MNN "
+              << (backend == ExecutionBackend::OPENCL_GPU
+                      ? "OpenCL primary backend"
+                      : "CPU backend")
+              << " selected.\n";
     return true;
 }
 
 void InferenceScheduler::switchBackend(ExecutionBackend backend) {
     if (currentBackend_ == backend ||
-        (backend == ExecutionBackend::GPU_DELEGATE && gpuUnavailable_)) {
+        (backend == ExecutionBackend::OPENCL_GPU && gpuUnavailable_)) {
         return;
     }
 
     if (backend == ExecutionBackend::CPU_FALLBACK) {
         std::cout << "[Daemon] Thermal mitigation active: switching to CPU.\n";
     } else {
-        std::cout << "[Daemon] Thermal recovery: restoring the GPU delegate.\n";
+        std::cout << "[Daemon] Thermal recovery: restoring the OpenCL GPU.\n";
     }
 
     try {
         if (!initializeSession(backend)) {
-            gpuUnavailable_ = true;
+            if (backend == ExecutionBackend::OPENCL_GPU) {
+                gpuUnavailable_ = true;
+            } else {
+                throw std::runtime_error("MNN CPU session could not be created");
+            }
         }
     } catch (const std::exception& e) {
         std::cerr << "[Scheduler Warning] Could not switch inference backend ("
                   << e.what() << "). Keeping the current session.\n";
-        if (backend == ExecutionBackend::GPU_DELEGATE) {
+        if (backend == ExecutionBackend::OPENCL_GPU) {
             gpuUnavailable_ = true;
         }
     }
@@ -144,22 +143,32 @@ void InferenceScheduler::switchBackend(ExecutionBackend backend) {
 
 double InferenceScheduler::runInference(const std::vector<float>& input,
                                         std::vector<float>& output) {
-    if (!interpreter_) {
-        throw std::runtime_error("inference session is not initialized");
+    if (!interpreter_ || !session_) {
+        throw std::runtime_error("MNN inference session is not initialized");
     }
     if (input.size() != kInputSize) {
         throw std::runtime_error(
             "input tensor must contain exactly 150528 float values");
     }
 
-    TfLiteTensor* inputTensor = interpreter_->input_tensor(0);
-    if (!inputTensor || inputTensor->bytes != kInputSize * sizeof(float)) {
+    MNN::Tensor* inputTensor = interpreter_->getSessionInput(session_, nullptr);
+    if (!inputTensor || !isFloat32(inputTensor)) {
         throw std::runtime_error(
-            "model input tensor must contain exactly 150528 float values");
+            "MNN model input must be float32");
     }
 
     const auto start = std::chrono::steady_clock::now();
-    float* modelInput = inputTensor->data.f;
+    const MNN::Tensor::DimensionType inputFormat =
+        inputIsNhwc_ ? MNN::Tensor::TENSORFLOW : MNN::Tensor::CAFFE;
+    MNN::Tensor hostInput(inputTensor, inputFormat);
+    if (hostInput.elementSize() != static_cast<int>(kInputSize)) {
+        throw std::runtime_error(
+            "MNN model input must contain exactly 150528 float32 values");
+    }
+    float* modelInput = hostInput.host<float>();
+    if (!modelInput) {
+        throw std::runtime_error("could not allocate host input tensor");
+    }
     if (inputIsNhwc_) {
         for (size_t pixel = 0; pixel < 224 * 224; ++pixel) {
             modelInput[pixel * 3] = input[pixel];
@@ -170,19 +179,38 @@ double InferenceScheduler::runInference(const std::vector<float>& input,
         std::copy(input.begin(), input.end(), modelInput);
     }
 
-    if (interpreter_->Invoke() != kTfLiteOk) {
-        throw std::runtime_error("TensorFlow Lite inference failed");
+    if (currentBackend_ == ExecutionBackend::CPU_FALLBACK &&
+        inputTensor->host<float>()) {
+        std::copy(modelInput, modelInput + kInputSize,
+                  inputTensor->host<float>());
+    } else if (!inputTensor->copyFromHostTensor(&hostInput)) {
+        throw std::runtime_error("could not copy input to the MNN backend");
     }
 
-    const TfLiteTensor* outputTensor = interpreter_->output_tensor(0);
-    if (!outputTensor || outputTensor->type != kTfLiteFloat32 ||
-        outputTensor->bytes == 0 ||
-        outputTensor->bytes % sizeof(float) != 0) {
-        throw std::runtime_error(
-            "model output must be a non-empty float32 tensor");
+    if (interpreter_->runSession(session_) != MNN::NO_ERROR) {
+        throw std::runtime_error("MNN inference failed");
     }
-    const size_t outputSize = outputTensor->bytes / sizeof(float);
-    output.assign(outputTensor->data.f, outputTensor->data.f + outputSize);
+
+    MNN::Tensor* outputTensor =
+        interpreter_->getSessionOutput(session_, nullptr);
+    if (!outputTensor || !isFloat32(outputTensor) ||
+        outputTensor->elementSize() <= 0) {
+        throw std::runtime_error(
+            "MNN model output must be a non-empty float32 tensor");
+    }
+    MNN::Tensor hostOutput(outputTensor, MNN::Tensor::CAFFE);
+    float* hostOutputData = hostOutput.host<float>();
+    if (!hostOutputData) {
+        throw std::runtime_error("could not allocate host output tensor");
+    }
+    if (outputTensor->host<float>()) {
+        std::copy(outputTensor->host<float>(),
+                  outputTensor->host<float>() + outputTensor->elementSize(),
+                  hostOutputData);
+    } else if (!outputTensor->copyToHostTensor(&hostOutput)) {
+        throw std::runtime_error("could not copy MNN output to host");
+    }
+    output.assign(hostOutputData, hostOutputData + hostOutput.elementSize());
 
     const auto end = std::chrono::steady_clock::now();
     return std::chrono::duration<double, std::milli>(end - start).count();

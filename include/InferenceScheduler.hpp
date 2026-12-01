@@ -1,14 +1,12 @@
 #pragma once
 
-#include <tensorflow/lite/interpreter.h>
-#include <tensorflow/lite/model.h>
+#include <MNN/Interpreter.hpp>
 
-#include <memory>
 #include <string>
 #include <vector>
 
 enum class ExecutionBackend {
-    GPU_DELEGATE,
+    OPENCL_GPU,
     CPU_FALLBACK
 };
 
@@ -28,9 +26,8 @@ public:
 private:
     bool initializeSession(ExecutionBackend backend);
 
-    std::unique_ptr<tflite::FlatBufferModel> model_;
-    std::unique_ptr<tflite::Interpreter> interpreter_;
-    TfLiteDelegate* gpuDelegate_ = nullptr;
+    MNN::Interpreter* interpreter_ = nullptr;
+    MNN::Session* session_ = nullptr;
     ExecutionBackend currentBackend_ = ExecutionBackend::CPU_FALLBACK;
     bool gpuUnavailable_ = false;
     bool inputIsNhwc_ = false;

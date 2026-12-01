@@ -10,7 +10,6 @@ ThermalMonitor::ThermalMonitor(std::string sysfsPath)
 float ThermalMonitor::readCurrentTemperature() {
     std::ifstream file(path_);
     if (!file.is_open()) {
-        // Fallback simulation value if sysfs path is unavailable on test host
         return 45.0f; 
     }
     long millidegrees = 0;
