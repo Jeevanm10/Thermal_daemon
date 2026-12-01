@@ -230,10 +230,10 @@ int main(int argc, char** argv) {
             latestPredictions[nextTensor] = {
                 tensorFile.filename().string(), classIndex, *best, durationMs,
                 backend};
-            std::cout << "[Inference] " << tensorFile.filename().string()
-                      << " top1=" << classIndex << " score=" << *best
-                      << " latency_ms=" << durationMs
-                      << " backend=" << backend << "\n";
+            // std::cout << "[Inference] " << tensorFile.filename().string()
+            //           << " top1=" << classIndex << " score=" << *best
+            //           << " latency_ms=" << durationMs
+            //           << " backend=" << backend << "\n";
 
             nextTensor = (nextTensor + 1) % tensorFiles.size();
             if (nextTensor == 0) {
