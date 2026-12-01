@@ -128,9 +128,6 @@ void runBenchmark(const std::string& inputDirectory) {
             const size_t classIndex =
                 static_cast<size_t>(std::distance(output.begin(), best));
             const std::string tensorName = tensorFile.filename().string();
-            std::cout << "[Benchmark] " << tensorName
-                      << " top1=" << classIndex << " score=" << *best
-                      << " latency_ms=" << durationMs << "\n";
             writeCsvField(report, passName);
             report << ',';
             writeCsvField(report, tensorName);
